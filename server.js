@@ -39,6 +39,7 @@ const directLeaveRuleSettingRoutes = require('./routes/directLeaveRuleSettingRou
 
 const studentNoteRoutes = require('./routes/studentNoteRoutes');
 const studentNoteTemplateRoutes = require('./routes/studentNoteTemplateRoutes');
+const studentNoteWeeklyRoutes = require('./routes/studentNoteWeeklyRoutes');
 
 dotenv.config();
 
@@ -88,7 +89,7 @@ app.use("/api/audit-logs",auditLogRoutes);
 app.use("/api/leave-applications", leaveApplicationRoutes);
 app.use('/api/direct-leave-rules',directLeaveRuleSettingRoutes);
 
-
+app.use('/api/student-notes-weekly', studentNoteWeeklyRoutes);
 // Kết nối MongoDB
 mongoose.connect(process.env.MONGO_URI, {
  
