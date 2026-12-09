@@ -1,81 +1,128 @@
+
 const Setting = require('../models/Setting');
 
+const toPlainSettings = (setting) => {
+  const data = setting.toObject();
+
+  if (data.maxClassAcademicScoresByGrade instanceof Map) {
+    data.maxClassAcademicScoresByGrade = Object.fromEntries(
+      data.maxClassAcademicScoresByGrade
+    );
+  }
+
+  return data;
+};
+
+// Lấy cấu hình
 exports.getSettings = async (req, res) => {
   try {
     let setting = await Setting.findOne();
 
     if (!setting) {
-      // Nếu chưa có, tạo mới với default
       setting = await Setting.create({});
     }
 
-    // Convert Map to plain object nếu cần
-    const settingsData = setting.toObject();
-    if (settingsData.maxClassAcademicScoresByGrade instanceof Map) {
-      settingsData.maxClassAcademicScoresByGrade = Object.fromEntries(settingsData.maxClassAcademicScoresByGrade);
-    }
-      if (settingsData.limitGVCNHandling === undefined) {
-      settingsData.limitGVCNHandling = false;
-    }
-    res.json(settingsData);
+    res.json(toPlainSettings(setting));
   } catch (err) {
     console.error('Lỗi khi lấy settings:', err);
-    res.status(500).json({ message: 'Lỗi server khi lấy settings.' });
+    res.status(500).json({
+      message: 'Lỗi server khi lấy settings.',
+    });
   }
 };
 
+// Cập nhật toàn bộ hoặc một phần cấu hình
 exports.updateSettings = async (req, res) => {
   try {
-    const update = req.body;
+    const update = { ...req.body };
 
-    // Convert object back to Map nếu cần
-    if (update.maxClassAcademicScoresByGrade && !(update.maxClassAcademicScoresByGrade instanceof Map)) {
-      update.maxClassAcademicScoresByGrade = new Map(Object.entries(update.maxClassAcademicScoresByGrade));
-    }
+    // Không cho phép cập nhật các trường ngoài cấu hình
+    const allowedFields = [
+      'maxConductScore',
+      'backgroundImagePC',
+      'backgroundImageMobile',
+      'maxClassAcademicScoresByGrade',
+      'minAcademicCountToRank',
+      'disciplinePointDeduction',
+      'maxWeeklyDisciplineScore',
+      'classViolationLimit',
+      'maxWeeklyAttendanceScore',
+      'maxWeeklyHygieneScore',
+      'limitGVCNHandling',
+      'showLunarCalendar',
+      'showCountdown',
+      'showClock',
+      'roles',
+    ];
 
-    const setting = await Setting.findOneAndUpdate({}, update, { new: true, upsert: true });
+    const safeUpdate = {};
 
-    const settingsData = setting.toObject();
-    if (settingsData.maxClassAcademicScoresByGrade instanceof Map) {
-      settingsData.maxClassAcademicScoresByGrade = Object.fromEntries(settingsData.maxClassAcademicScoresByGrade);
-    }
+    allowedFields.forEach((field) => {
+      if (update[field] !== undefined) {
+        safeUpdate[field] = update[field];
+      }
+    });
 
-    res.json(settingsData);
+    // Map được Mongoose hỗ trợ trực tiếp từ object
+    const setting = await Setting.findOneAndUpdate(
+      {},
+      { $set: safeUpdate },
+      {
+        new: true,
+        upsert: true,
+        runValidators: true,
+        setDefaultsOnInsert: true,
+      }
+    );
+
+    res.json(toPlainSettings(setting));
   } catch (err) {
     console.error('Lỗi khi cập nhật settings:', err);
-    res.status(500).json({ message: 'Lỗi server khi cập nhật settings.' });
+    res.status(500).json({
+      message: 'Lỗi server khi cập nhật settings.',
+      error: err.message,
+    });
   }
 };
 
+// API cập nhật riêng giới hạn xử lý kỷ luật
 exports.updateSetting = async (req, res) => {
   try {
-    const { limitGVCNHandling, classViolationLimit } = req.body;
+    const {
+      limitGVCNHandling,
+      classViolationLimit,
+    } = req.body;
 
-    let setting = await Setting.findOne();
-    if (!setting) setting = new Setting({});
+    const update = {};
 
-    // ✅ Cập nhật từng trường nếu có gửi lên
     if (limitGVCNHandling !== undefined) {
-      setting.limitGVCNHandling = limitGVCNHandling;
+      update.limitGVCNHandling = limitGVCNHandling;
     }
 
     if (classViolationLimit !== undefined) {
-      setting.classViolationLimit = classViolationLimit;
+      update.classViolationLimit = classViolationLimit;
     }
 
-    await setting.save();
+    const setting = await Setting.findOneAndUpdate(
+      {},
+      { $set: update },
+      {
+        new: true,
+        upsert: true,
+        runValidators: true,
+        setDefaultsOnInsert: true,
+      }
+    );
 
     res.json({
-      message: "Cập nhật giới hạn xử lý kỷ luật thành công",
-      setting,
+      message: 'Cập nhật giới hạn xử lý kỷ luật thành công',
+      setting: toPlainSettings(setting),
     });
   } catch (err) {
-    console.error("Lỗi khi cập nhật setting:", err);
-    res.status(500).json({ message: "Lỗi server" });
+    console.error('Lỗi khi cập nhật setting:', err);
+    res.status(500).json({
+      message: 'Lỗi server',
+      error: err.message,
+    });
   }
 };
-
-
-
-
-
