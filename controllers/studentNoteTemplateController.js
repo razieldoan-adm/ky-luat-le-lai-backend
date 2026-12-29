@@ -1,12 +1,40 @@
+const mongoose = require('mongoose');
 const StudentNoteTemplate = require('../models/StudentNoteTemplate');
+const Rule = require('../models/Rule');
+
+// Lấy thông tin nội quy
+const getRuleSnapshot = async (ruleId) => {
+  if (!ruleId) return null;
+
+  if (!mongoose.Types.ObjectId.isValid(ruleId)) {
+    throw new Error('ID nội quy không hợp lệ');
+  }
+
+  const rule = await Rule.findById(ruleId);
+
+  if (!rule || rule.active === false) {
+    throw new Error('Nội quy không tồn tại hoặc đã bị khóa');
+  }
+
+  if (!rule.ruleCode || !rule.groupCode || !rule.title) {
+    throw new Error('Nội quy thiếu mã nhóm, mã nội quy hoặc tiêu đề');
+  }
+
+  return {
+    ruleId: rule._id,
+    ruleCode: rule.ruleCode,
+    groupCode: rule.groupCode,
+    groupName: rule.groupName || '',
+    ruleTitle: rule.title,
+    rulePoint: Number(rule.point) || 0,
+  };
+};
 
 // Lấy danh sách mẫu
 exports.getTemplates = async (req, res) => {
   try {
     const filter = {};
 
-    // Mặc định chỉ lấy mẫu đang sử dụng.
-    // Quản lý mẫu truyền ?all=true để xem cả mẫu đã tắt.
     if (req.query.all !== 'true') {
       filter.active = true;
     }
@@ -25,7 +53,7 @@ exports.getTemplates = async (req, res) => {
 // Thêm mẫu
 exports.createTemplate = async (req, res) => {
   try {
-    const { content } = req.body;
+    const { content, ruleId } = req.body;
 
     if (!content || !content.trim()) {
       return res.status(400).json({
@@ -33,8 +61,18 @@ exports.createTemplate = async (req, res) => {
       });
     }
 
+    const ruleSnapshot = await getRuleSnapshot(ruleId);
+
     const template = await StudentNoteTemplate.create({
       content: content.trim(),
+      ...(ruleSnapshot || {
+        ruleId: null,
+        ruleCode: '',
+        groupCode: '',
+        groupName: '',
+        ruleTitle: '',
+        rulePoint: 0,
+      }),
     });
 
     res.status(201).json({
@@ -42,7 +80,7 @@ exports.createTemplate = async (req, res) => {
       data: template,
     });
   } catch (error) {
-    res.status(500).json({
+    res.status(400).json({
       message: error.message,
     });
   }
@@ -51,7 +89,7 @@ exports.createTemplate = async (req, res) => {
 // Chỉnh sửa mẫu
 exports.updateTemplate = async (req, res) => {
   try {
-    const { content, active } = req.body;
+    const { content, active, ruleId } = req.body;
 
     const updateData = {};
 
@@ -67,6 +105,24 @@ exports.updateTemplate = async (req, res) => {
 
     if (typeof active === 'boolean') {
       updateData.active = active;
+    }
+
+    // Chỉ xử lý liên kết khi request có gửi ruleId.
+    // ruleId = null hoặc '' nghĩa là bỏ liên kết.
+    if (Object.prototype.hasOwnProperty.call(req.body, 'ruleId')) {
+      if (ruleId === null || ruleId === '') {
+        Object.assign(updateData, {
+          ruleId: null,
+          ruleCode: '',
+          groupCode: '',
+          groupName: '',
+          ruleTitle: '',
+          rulePoint: 0,
+        });
+      } else {
+        const ruleSnapshot = await getRuleSnapshot(ruleId);
+        Object.assign(updateData, ruleSnapshot);
+      }
     }
 
     const updated = await StudentNoteTemplate.findByIdAndUpdate(
@@ -89,7 +145,7 @@ exports.updateTemplate = async (req, res) => {
       data: updated,
     });
   } catch (error) {
-    res.status(500).json({
+    res.status(400).json({
       message: error.message,
     });
   }
