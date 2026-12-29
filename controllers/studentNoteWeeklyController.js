@@ -2,6 +2,8 @@ const mongoose = require('mongoose');
 const StudentNoteWeekly = require('../models/StudentNoteWeekly');
 const Student = require('../models/Student');
 const Rule = require('../models/Rule');
+const Violation = require('../models/Violation');
+const violationController = require('./violationController');
 
 const isValidDate = (date) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return false;
@@ -110,6 +112,164 @@ exports.createStudentNote = async (req, res) => {
         ? 'Dữ liệu học sinh trong tuần đang được cập nhật, vui lòng thử lại'
         : error.message,
     });
+  }
+};
+
+// Chuyển đúng 3 ghi chú chưa chuyển, cùng học sinh + nội quy + tuần,
+// qua chính controller tạo vi phạm hiện tại để giữ audit log và cập nhật hạnh kiểm.
+exports.convertRuleNotesToViolation = async (req, res) => {
+  let reservedEntryIds = [];
+  let weeklyId = null;
+  let violationWasCreated = false;
+  let attemptedViolationTime = null;
+  let itemForConversion = null;
+  let snapshotForConversion = null;
+  try {
+    const { id } = req.params;
+    const { ruleId } = req.body;
+    if (!mongoose.isValidObjectId(id) || !mongoose.isValidObjectId(ruleId)) {
+      return res.status(400).json({ message: 'Mã ghi chú hoặc nội quy không hợp lệ' });
+    }
+
+    const item = await StudentNoteWeekly.findById(id);
+    if (!item) return res.status(404).json({ message: 'Không tìm thấy hồ sơ học sinh' });
+
+    itemForConversion = item;
+    const linkedEntries = item.entries
+      .filter((entry) => String(entry.ruleId || '') === String(ruleId) && !entry.violationCreated)
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
+        new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+
+    if (linkedEntries.length < 3) {
+      return res.status(400).json({
+        message: `Nội quy này mới có ${linkedEntries.length}/3 ghi chú chưa chuyển trong tuần.`,
+      });
+    }
+
+    // Mỗi lần chuyển lấy đúng 3 ghi chú cũ nhất. Đánh dấu trước bằng một update
+    // có điều kiện để hai yêu cầu đồng thời không thể cùng lấy một nhóm ghi chú.
+    reservedEntryIds = linkedEntries.slice(0, 3).map((entry) => entry._id);
+    weeklyId = item._id;
+    const reserveResult = await StudentNoteWeekly.updateOne(
+      {
+        _id: item._id,
+        entries: {
+          $all: reservedEntryIds.map((entryId) => ({
+            $elemMatch: { _id: entryId, ruleId, violationCreated: { $ne: true } },
+          })),
+        },
+      },
+      { $set: { 'entries.$[entry].violationCreated': true } },
+      {
+        arrayFilters: [{
+          'entry._id': { $in: reservedEntryIds },
+          'entry.ruleId': ruleId,
+          'entry.violationCreated': { $ne: true },
+        }],
+      }
+    );
+
+    if (!reserveResult.modifiedCount) {
+      return res.status(409).json({ message: 'Các ghi chú vừa được xử lý ở thao tác khác. Vui lòng tải lại.' });
+    }
+
+    const snapshot = await getRuleSnapshot(ruleId);
+    snapshotForConversion = snapshot;
+    if (!snapshot) throw new Error('Không tìm thấy nội quy được liên kết');
+    if (!snapshot.ruleTitle) throw new Error('Nội quy chưa có tên để tạo vi phạm');
+
+    // Dùng lại controller hiện hữu. Giữ nguyên req gốc để createAuditLog đọc được
+    // thông tin người đăng nhập; chỉ thay body trong thời gian gọi và khôi phục ngay.
+    const originalBody = req.body;
+    attemptedViolationTime = new Date();
+    const violationReqBody = {
+      name: item.studentName,
+      className: item.className,
+      description: snapshot.ruleTitle,
+      ruleCode: snapshot.ruleCode,
+      groupCode: snapshot.groupCode,
+      academicYear: item.academicYear,
+      weekNumber: item.weekNumber,
+      time: attemptedViolationTime,
+    };
+    const proxyRes = {
+      statusCode: 200,
+      payload: null,
+      status(code) { this.statusCode = code; return this; },
+      json(payload) { this.payload = payload; return this; },
+    };
+
+    try {
+      req.body = violationReqBody;
+      await violationController.createViolation(req, proxyRes);
+    } finally {
+      req.body = originalBody;
+    }
+
+    let createdViolation = proxyRes.payload?.violation || null;
+    if (proxyRes.statusCode < 200 || proxyRes.statusCode >= 300 || !createdViolation?._id) {
+      // createViolation có thể đã lưu Violation rồi mới lỗi ở audit/điểm hạnh kiểm.
+      // Tra cứu theo timestamp duy nhất để không mở khóa và tạo trùng trong lần bấm sau.
+      createdViolation = await Violation.findOne({
+        name: String(item.studentName || '').trim().toLowerCase(),
+        className: String(item.className || '').trim().toUpperCase(),
+        description: snapshot.ruleTitle,
+        ruleCode: snapshot.ruleCode,
+        groupCode: snapshot.groupCode,
+        academicYear: String(item.academicYear).trim(),
+        weekNumber: Number(item.weekNumber),
+        time: attemptedViolationTime,
+      });
+      if (!createdViolation) {
+        const detail = proxyRes.payload?.detail || proxyRes.payload?.error || 'Không thể tạo vi phạm';
+        throw new Error(detail);
+      }
+      // Violation đã tồn tại; bảo đảm điểm hạnh kiểm được tính lại nếu lần gọi
+      // controller trước đó lỗi sau bước lưu Violation.
+      if (violationController.updateStudentConductScore) {
+        await violationController.updateStudentConductScore(
+          item.studentName, item.className, item.academicYear, item.weekNumber
+        );
+      }
+    }
+
+    violationWasCreated = true;
+    const violationId = createdViolation._id;
+    await StudentNoteWeekly.updateOne(
+      { _id: weeklyId },
+      {
+        $set: {
+          'entries.$[entry].violationId': violationId,
+          'entries.$[entry].convertedAt': new Date(),
+          'entries.$[entry].violationCreated': true,
+        },
+      },
+      { arrayFilters: [{ 'entry._id': { $in: reservedEntryIds } }] }
+    );
+
+    return res.status(201).json({
+      message: 'Đã chuyển 3 ghi chú thành một vi phạm.',
+      violation: createdViolation,
+      conductScore: proxyRes.payload?.conductScore,
+      convertedEntryIds: reservedEntryIds,
+    });
+  } catch (error) {
+    // Nếu chưa tạo được Violation, giải phóng các ghi chú đã được giữ chỗ.
+    // Nếu controller đã tạo Violation nhưng lỗi ở bước trả kết quả, giữ khóa để
+    // tránh tạo trùng; trường hợp này cần kiểm tra log backend trước khi xử lý lại.
+    if (!violationWasCreated && weeklyId && reservedEntryIds.length) {
+      try {
+        await StudentNoteWeekly.updateOne(
+          { _id: weeklyId },
+          { $set: { 'entries.$[entry].violationCreated': false } },
+          { arrayFilters: [{ 'entry._id': { $in: reservedEntryIds }, 'entry.violationId': null }] }
+        );
+      } catch (rollbackError) {
+        console.error('Không thể hoàn tác giữ chỗ ghi chú:', rollbackError);
+      }
+    }
+    console.error('convertRuleNotesToViolation:', error);
+    return res.status(400).json({ message: error.message || 'Không thể chuyển ghi chú thành vi phạm' });
   }
 };
 
