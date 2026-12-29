@@ -1,270 +1,154 @@
-
+const mongoose = require('mongoose');
 const StudentNoteWeekly = require('../models/StudentNoteWeekly');
 const Student = require('../models/Student');
+const Rule = require('../models/Rule');
 
-// Kiểm tra ngày YYYY-MM-DD
 const isValidDate = (date) => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) {
-    return false;
-  }
-
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return false;
   const parsed = new Date(`${date}T00:00:00.000Z`);
-
-  return (
-    !Number.isNaN(parsed.getTime()) &&
-    parsed.toISOString().slice(0, 10) === date
-  );
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
 };
 
-// Kiểm tra thông tin tuần
 const validateWeek = (academicYear, weekNumber, date) => {
-  if (!academicYear || !String(academicYear).trim()) {
-    throw new Error('Thiếu năm học');
-  }
-
+  if (!academicYear || !String(academicYear).trim()) throw new Error('Thiếu năm học');
   const week = Number(weekNumber);
-
-  if (!Number.isInteger(week) || week < 1) {
-    throw new Error('Tuần không hợp lệ');
-  }
-
-  if (!isValidDate(date)) {
-    throw new Error('Ngày ghi nhận không hợp lệ');
-  }
+  if (!Number.isInteger(week) || week < 1) throw new Error('Tuần không hợp lệ');
+  if (!isValidDate(date)) throw new Error('Ngày ghi nhận không hợp lệ');
 };
 
-// Lấy thông tin học sinh
 const getStudents = async (studentIds) => {
   if (!Array.isArray(studentIds) || studentIds.length === 0) {
     throw new Error('Vui lòng chọn ít nhất một học sinh');
   }
-
   const uniqueIds = [...new Set(studentIds.map(String))];
-
-  const students = await Student.find({
-    _id: { $in: uniqueIds },
-  }).select('_id name className');
-
-  if (students.length !== uniqueIds.length) {
-    throw new Error('Có học sinh không tồn tại trong hệ thống');
+  if (uniqueIds.some((id) => !mongoose.isValidObjectId(id))) {
+    throw new Error('Mã học sinh không hợp lệ');
   }
-
+  const students = await Student.find({ _id: { $in: uniqueIds } }).select('_id name className');
+  if (students.length !== uniqueIds.length) throw new Error('Có học sinh không tồn tại trong hệ thống');
   return uniqueIds.map((id) => {
-    const student = students.find(
-      (s) => s._id.toString() === id
-    );
-
-    return {
-      studentId: student._id,
-      studentName: student.name,
-      className: student.className,
-    };
+    const student = students.find((s) => s._id.toString() === id);
+    return { studentId: student._id, studentName: student.name, className: student.className };
   });
 };
 
-// GET: Lấy ghi chú theo tuần
+// Lấy rule từ DB, không tin các mã nhóm/mã lỗi do client tự gửi.
+const getRuleSnapshot = async (ruleId) => {
+  if (!ruleId) return null;
+  if (!mongoose.isValidObjectId(ruleId)) throw new Error('Nội quy được chọn không hợp lệ');
+  const rule = await Rule.findById(ruleId).lean();
+  if (!rule || rule.active === false) throw new Error('Nội quy không tồn tại hoặc đã ngừng áp dụng');
+  if (!rule.ruleCode || !rule.groupCode) throw new Error('Nội quy thiếu mã nhóm hoặc mã nội quy');
+  return {
+    ruleId: rule._id,
+    ruleCode: String(rule.ruleCode).trim().toUpperCase(),
+    groupCode: String(rule.groupCode).trim().toUpperCase(),
+    groupName: String(rule.groupName || '').trim(),
+    ruleTitle: String(rule.title || '').trim(),
+    rulePoint: Number(rule.point) || 0,
+  };
+};
+
 exports.getStudentNotes = async (req, res) => {
   try {
     const { academicYear, weekNumber, keyword } = req.query;
-
-    if (!academicYear || !weekNumber) {
-      return res.status(400).json({
-        message: 'Vui lòng chọn năm học và tuần',
-      });
+    if (!academicYear || !weekNumber || !Number.isInteger(Number(weekNumber)) || Number(weekNumber) < 1) {
+      return res.status(400).json({ message: 'Vui lòng chọn năm học và tuần hợp lệ' });
     }
-
-    const filter = {
-      academicYear: String(academicYear),
-      weekNumber: Number(weekNumber),
-    };
-
-    let notes = await StudentNoteWeekly.find(filter)
-      .sort({ className: 1, studentName: 1 })
-      .lean();
-
+    const filter = { academicYear: String(academicYear), weekNumber: Number(weekNumber) };
+    let notes = await StudentNoteWeekly.find(filter).sort({ className: 1, studentName: 1 }).lean();
     if (keyword && String(keyword).trim()) {
       const search = String(keyword).trim().toLowerCase();
-
       notes = notes.filter((item) =>
         item.studentName.toLowerCase().includes(search) ||
         item.className.toLowerCase().includes(search) ||
-        item.entries.some((entry) =>
-          entry.content.toLowerCase().includes(search)
-        )
+        item.entries.some((entry) => entry.content.toLowerCase().includes(search) ||
+          String(entry.ruleCode || '').toLowerCase().includes(search) ||
+          String(entry.ruleTitle || '').toLowerCase().includes(search))
       );
     }
-
-    res.json(notes);
+    return res.json(notes);
   } catch (error) {
     console.error('getStudentNotes:', error);
-
-    res.status(500).json({
-      message: 'Lỗi lấy danh sách ghi chú',
-      error: error.message,
-    });
+    return res.status(500).json({ message: 'Lỗi lấy danh sách ghi chú', error: error.message });
   }
 };
 
-// POST: Thêm ghi nhận cho một hoặc nhiều học sinh
 exports.createStudentNote = async (req, res) => {
   try {
-    const {
-      studentIds,
-      note,
-      date,
-      academicYear,
-      weekNumber,
-    } = req.body;
-
-    if (!note || !note.trim()) {
-      return res.status(400).json({
-        message: 'Vui lòng nhập nội dung ghi chú',
-      });
-    }
-
+    const { studentIds, note, date, academicYear, weekNumber, ruleId } = req.body;
+    if (!note || !String(note).trim()) return res.status(400).json({ message: 'Vui lòng nhập nội dung ghi chú' });
     validateWeek(academicYear, weekNumber, date);
-
-    const students = await getStudents(studentIds);
+    const [students, ruleSnapshot] = await Promise.all([
+      getStudents(studentIds),
+      ruleId ? getRuleSnapshot(ruleId) : Promise.resolve(null),
+    ]);
     const week = Number(weekNumber);
-
-    const results = await Promise.all(
-      students.map((student) =>
-        StudentNoteWeekly.findOneAndUpdate(
-          {
-            studentId: student.studentId,
-            academicYear: String(academicYear).trim(),
-            weekNumber: week,
-          },
-          {
-            $setOnInsert: {
-              studentName: student.studentName,
-              className: student.className,
-            },
-            $push: {
-              entries: {
-                date,
-                content: note.trim(),
-              },
-            },
-          },
-          {
-            new: true,
-            upsert: true,
-            runValidators: true,
-            setDefaultsOnInsert: true,
-          }
-        )
+    const entry = {
+      date,
+      content: String(note).trim(),
+      ...(ruleSnapshot || {}),
+      violationCreated: false,
+      violationId: null,
+      convertedAt: null,
+    };
+    const results = await Promise.all(students.map((student) =>
+      StudentNoteWeekly.findOneAndUpdate(
+        { studentId: student.studentId, academicYear: String(academicYear).trim(), weekNumber: week },
+        {
+          $setOnInsert: { studentName: student.studentName, className: student.className },
+          $push: { entries: entry },
+        },
+        { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
       )
-    );
-
-    res.status(201).json({
-      message: 'Đã lưu ghi nhận thành công',
-      data: results,
-    });
+    ));
+    return res.status(201).json({ message: 'Đã lưu ghi nhận thành công', data: results });
   } catch (error) {
     console.error('createStudentNote:', error);
-
-    res.status(400).json({
-      message:
-        error.code === 11000
-          ? 'Dữ liệu học sinh trong tuần đang được cập nhật, vui lòng thử lại'
-          : error.message,
+    return res.status(400).json({
+      message: error.code === 11000
+        ? 'Dữ liệu học sinh trong tuần đang được cập nhật, vui lòng thử lại'
+        : error.message,
     });
   }
 };
 
-// PUT: Sửa một nội dung ghi nhận
 exports.updateStudentNote = async (req, res) => {
   try {
     const { id, entryId } = req.params;
     const { note, date } = req.body;
-
-    if (!note || !note.trim()) {
-      return res.status(400).json({
-        message: 'Nội dung ghi chú không được để trống',
-      });
-    }
-
-    if (date && !isValidDate(date)) {
-      return res.status(400).json({
-        message: 'Ngày ghi nhận không hợp lệ',
-      });
-    }
-
+    if (!note || !String(note).trim()) return res.status(400).json({ message: 'Nội dung ghi chú không được để trống' });
+    if (date && !isValidDate(date)) return res.status(400).json({ message: 'Ngày ghi nhận không hợp lệ' });
     const item = await StudentNoteWeekly.findById(id);
-
-    if (!item) {
-      return res.status(404).json({
-        message: 'Không tìm thấy hồ sơ học sinh',
-      });
-    }
-
+    if (!item) return res.status(404).json({ message: 'Không tìm thấy hồ sơ học sinh' });
     const entry = item.entries.id(entryId);
-
-    if (!entry) {
-      return res.status(404).json({
-        message: 'Không tìm thấy nội dung ghi nhận',
-      });
-    }
-
-    entry.content = note.trim();
-
-    if (date) {
-      entry.date = date;
-    }
-
+    if (!entry) return res.status(404).json({ message: 'Không tìm thấy nội dung ghi nhận' });
+    if (entry.violationCreated) return res.status(409).json({ message: 'Ghi nhận đã chuyển thành vi phạm, không thể sửa nội dung nữa' });
+    entry.content = String(note).trim();
+    if (date) entry.date = date;
+    // Cố ý không thay đổi ruleId/ruleCode/groupCode khi sửa nội dung.
     await item.save();
-
-    res.json({
-      message: 'Đã cập nhật ghi nhận',
-      data: item,
-    });
+    return res.json({ message: 'Đã cập nhật ghi nhận', data: item });
   } catch (error) {
     console.error('updateStudentNote:', error);
-
-    res.status(400).json({
-      message: error.message,
-    });
+    return res.status(400).json({ message: error.message });
   }
 };
 
-// DELETE: Xóa một nội dung ghi nhận
 exports.deleteStudentNote = async (req, res) => {
   try {
     const { id, entryId } = req.params;
-
     const item = await StudentNoteWeekly.findById(id);
-
-    if (!item) {
-      return res.status(404).json({
-        message: 'Không tìm thấy hồ sơ học sinh',
-      });
-    }
-
+    if (!item) return res.status(404).json({ message: 'Không tìm thấy hồ sơ học sinh' });
     const entry = item.entries.id(entryId);
-
-    if (!entry) {
-      return res.status(404).json({
-        message: 'Không tìm thấy nội dung ghi nhận',
-      });
-    }
-
+    if (!entry) return res.status(404).json({ message: 'Không tìm thấy nội dung ghi nhận' });
+    if (entry.violationCreated) return res.status(409).json({ message: 'Ghi nhận đã chuyển thành vi phạm, không thể xóa' });
     entry.deleteOne();
-
-    if (item.entries.length === 0) {
-      await item.deleteOne();
-    } else {
-      await item.save();
-    }
-
-    res.json({
-      message: 'Đã xóa nội dung ghi nhận',
-    });
+    if (item.entries.length === 0) await item.deleteOne();
+    else await item.save();
+    return res.json({ message: 'Đã xóa nội dung ghi nhận' });
   } catch (error) {
     console.error('deleteStudentNote:', error);
-
-    res.status(500).json({
-      message: error.message,
-    });
+    return res.status(500).json({ message: error.message });
   }
 };
