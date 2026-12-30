@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const StudentNoteWeekly = require('../models/StudentNoteWeekly');
+const StudentNoteTemplate = require('../models/StudentNoteTemplate');
 const Student = require('../models/Student');
 const Rule = require('../models/Rule');
 const Violation = require('../models/Violation');
@@ -76,16 +77,61 @@ exports.getStudentNotes = async (req, res) => {
   }
 };
 
+
 exports.createStudentNote = async (req, res) => {
   try {
-    const { studentIds, note, date, academicYear, weekNumber, ruleId } = req.body;
-    if (!note || !String(note).trim()) return res.status(400).json({ message: 'Vui lòng nhập nội dung ghi chú' });
+    const {
+      studentIds,
+      note,
+      date,
+      academicYear,
+      weekNumber,
+      templateId,
+      ruleId,
+    } = req.body;
+
+    if (!note || !String(note).trim()) {
+      return res.status(400).json({
+        message: 'Vui lòng nhập nội dung ghi chú',
+      });
+    }
+
     validateWeek(academicYear, weekNumber, date);
+
+    // Lấy nội quy từ ghi chú mẫu.
+    let selectedRuleId = ruleId || null;
+
+    if (templateId) {
+      if (!mongoose.isValidObjectId(templateId)) {
+        return res.status(400).json({
+          message: 'Mã ghi chú mẫu không hợp lệ',
+        });
+      }
+
+      const template = await StudentNoteTemplate
+        .findById(templateId)
+        .lean();
+
+      if (!template || template.active === false) {
+        return res.status(400).json({
+          message: 'Ghi chú mẫu không tồn tại hoặc đã ngừng sử dụng',
+        });
+      }
+
+      selectedRuleId = template.ruleId || null;
+    }
+
+    // Lấy thông tin học sinh và nội quy.
     const [students, ruleSnapshot] = await Promise.all([
       getStudents(studentIds),
-      ruleId ? getRuleSnapshot(ruleId) : Promise.resolve(null),
+      selectedRuleId
+        ? getRuleSnapshot(selectedRuleId)
+        : Promise.resolve(null),
     ]);
+
     const week = Number(weekNumber);
+
+    // Tạo nội dung ghi nhận kèm nội quy.
     const entry = {
       date,
       content: String(note).trim(),
@@ -94,19 +140,42 @@ exports.createStudentNote = async (req, res) => {
       violationId: null,
       convertedAt: null,
     };
-    const results = await Promise.all(students.map((student) =>
-      StudentNoteWeekly.findOneAndUpdate(
-        { studentId: student.studentId, academicYear: String(academicYear).trim(), weekNumber: week },
-        {
-          $setOnInsert: { studentName: student.studentName, className: student.className },
-          $push: { entries: entry },
-        },
-        { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+
+    const results = await Promise.all(
+      students.map((student) =>
+        StudentNoteWeekly.findOneAndUpdate(
+          {
+            studentId: student.studentId,
+            academicYear: String(academicYear).trim(),
+            weekNumber: week,
+          },
+          {
+            $setOnInsert: {
+              studentName: student.studentName,
+              className: student.className,
+            },
+            $push: {
+              entries: entry,
+            },
+          },
+          {
+            new: true,
+            upsert: true,
+            runValidators: true,
+            setDefaultsOnInsert: true,
+          }
+        )
       )
-    ));
-    return res.status(201).json({ message: 'Đã lưu ghi nhận thành công', data: results });
+    );
+
+    return res.status(201).json({
+      message: 'Đã lưu ghi nhận thành công',
+      data: results,
+    });
+
   } catch (error) {
     console.error('createStudentNote:', error);
+
     return res.status(400).json({
       message: error.code === 11000
         ? 'Dữ liệu học sinh trong tuần đang được cập nhật, vui lòng thử lại'
@@ -114,6 +183,7 @@ exports.createStudentNote = async (req, res) => {
     });
   }
 };
+
 
 // Chuyển đúng 3 ghi chú chưa chuyển, cùng học sinh + nội quy + tuần,
 // qua chính controller tạo vi phạm hiện tại để giữ audit log và cập nhật hạnh kiểm.
